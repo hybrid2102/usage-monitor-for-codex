@@ -7,7 +7,7 @@ The monitor uses `codex app-server --stdio`, a local JSONL/JSON-RPC-style protoc
 The first request initializes the client:
 
 ```json
-{"id":1,"method":"initialize","params":{"clientInfo":{"name":"usage-monitor-for-codex","version":"0.1.0"},"capabilities":{"experimentalApi":false}}}
+{"id":1,"method":"initialize","params":{"clientInfo":{"name":"usage-monitor-for-codex","version":"0.2.0"},"capabilities":{"experimentalApi":false}}}
 ```
 
 ## Account
