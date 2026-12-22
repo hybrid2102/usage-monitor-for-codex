@@ -16,6 +16,10 @@ Unofficial system-tray monitor for ChatGPT Codex usage limits, available for Win
 - Active ChatGPT account and plan
 - Codex CLI and IDE extension versions
 - Configurable popup, tray fields, autostart, and local event commands
+- **Refresh now** button in the popup and entry in the tray menu
+- Optional [forecast chart](docs/configuration.md#forecast-chart) that shows where your pace leads by the reset
+- Optional [work-hour pacing](docs/configuration.md#work-hour-pacing), so nights and weekends do not count against you
+- Optional [MCP server](docs/mcp-server.md) that lets Codex check your remaining quota before expensive work
 - Short retries and privacy-safe messages for transient usage-service failures
 
 ## Privacy-first integration
@@ -56,7 +60,7 @@ python -m compileall -q usage_monitor_for_codex
 python build.py
 ```
 
-See [configuration](docs/configuration.md), [event commands](docs/event-commands.md), [App Server integration](docs/api-reference.md), and [contributing](CONTRIBUTING.md).
+See [configuration](docs/configuration.md), [event commands](docs/event-commands.md), [MCP server](docs/mcp-server.md), [App Server integration](docs/api-reference.md), and [contributing](CONTRIBUTING.md).
 
 ## Current limitations
 

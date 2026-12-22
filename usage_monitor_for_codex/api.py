@@ -24,7 +24,7 @@ from .platforms import no_window_kwargs
 
 __all__ = [
     'CodexAppServerClient', 'CodexAppServerError', 'api_headers', 'close_client',
-    'fetch_prepaid_credits', 'fetch_profile', 'fetch_usage', 'is_authenticated',
+    'PrepaidCreditsUnavailable', 'fetch_prepaid_credits', 'fetch_profile', 'fetch_usage', 'is_authenticated',
     'normalize_rate_limits', 'read_access_token',
 ]
 
@@ -307,6 +307,10 @@ def fetch_usage() -> dict[str, Any]:
         }
 
 
+class PrepaidCreditsUnavailable(Exception):
+    """Compatibility hook for the shared cache; never raised, because no separate balance request exists."""
+
+
 def fetch_prepaid_credits(_org_uuid: Any) -> None:
     """Compatibility hook; Codex credit balance is part of the rate-limit snapshot."""
     return None
@@ -367,6 +371,10 @@ def normalize_rate_limits(payload: Any) -> dict[str, Any]:
                 'utilization': float(used),
                 'resets_at': _reset_iso(window.get('resetsAt')),
             }
+            if not is_default:
+                # An additional bucket covers one model or surface only, so
+                # running out of it does not block the rest of Codex.
+                normalized[field]['from_account_limits'] = True
 
     default_bucket = next((value for key, value in buckets if key == 'codex'), buckets[0][1] if buckets else {})
     credits = default_bucket.get('credits') if isinstance(default_bucket, dict) else None

@@ -24,6 +24,8 @@ While running, the application may hold the active account email, plan name, opa
 
 Configuration is read from the project settings location, respecting `CODEX_HOME` when set. If autostart or notification identity is enabled, the application may create the normal Windows registry values or Linux desktop files required for those features.
 
+The [MCP server](docs/mcp-server.md) is off unless you turn it on with the `mcp_server` setting. Codex then starts the application a second time with `--mcp`, and that process asks the running application over a channel that only your own user account can open: a named pipe on Windows, or the socket file `$XDG_RUNTIME_DIR/usage-monitor-for-codex-mcp.sock` (`0600`) on Linux. The socket file stays there after the application quits, until the next start with the setting on or the logout clears it. The tool returns usage percentages and reset times, never a token, email address, or account name. Whatever Codex reads becomes part of that conversation.
+
 Optional event commands are executed locally only when explicitly configured by the user. Their privacy and security impact depends on the commands chosen.
 
 ## Reporting issues

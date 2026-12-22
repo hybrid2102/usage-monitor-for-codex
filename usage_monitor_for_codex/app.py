@@ -17,30 +17,30 @@ from typing import Any
 import pystray  # type: ignore[import-untyped]  # no type stubs available
 
 from .api import api_headers, read_access_token
-from .cache import UsageCache
+from .cache import RESET_BUFFER, UsageCache, reset_offsets
 from .codex_cli import PROJECT_URL
 from .command import run_event_command
 from .instance_id import effective_config_dir, is_default_config_dir
 from .platforms import (
-    autostart_supported, get_idle_seconds, install_tray_click_handler, is_autostart_enabled,
-    is_screensaver_running, is_workstation_locked, set_autostart, show_error_box, sync_autostart_path,
-    taskbar_uses_light_theme, watch_theme_change,
+    TOOLTIP_MAX_LENGTH, autostart_supported, get_idle_seconds, install_tray_activate_handler, install_tray_click_handler,
+    is_autostart_enabled, is_screensaver_running, is_workstation_locked, set_autostart, show_error_box,
+    show_notification, sync_autostart_path, taskbar_uses_light_theme, watch_theme_change,
 )
 from .settings import (
-    ALERT_EXTRA_USAGE_SPENT, ALERT_TIME_AWARE, ALERT_TIME_AWARE_BELOW, ICON_FIELDS, IDLE_INTERVAL, IDLE_PAUSE,
+    ALERT_EXTRA_USAGE_SPENT, ALERT_TIME_AWARE, ALERT_TIME_AWARE_BELOW, ICON_FIELDS, IDLE_INTERVAL, IDLE_PAUSE, MCP_SERVER,
     NOTIFY_CODEX_UPDATE, ON_RESET_COMMAND, ON_STARTUP_COMMAND, ON_THRESHOLD_COMMAND, POLL_ERROR, POLL_FAST,
-    POLL_FAST_EXTRA, POLL_INTERVAL, QUICK_ACTION_COMMAND, get_alert_thresholds,
+    POLL_FAST_EXTRA, POLL_INTERVAL, POPUP_FIELDS, QUICK_ACTION_COMMAND, get_alert_thresholds,
 )
-from .formatting import elapsed_pct, field_period, format_credits, format_tooltip, parse_field_name, popup_label
+from .formatting import (
+    blocks_all_usage, elapsed_pct, field_period, fit_tooltip, format_credits, format_tooltip, is_active_quota, parse_field_name, popup_label,
+    resolve_icon_fields,
+)
 from .i18n import T
-from .popup import UsagePopup
+from .mcp_server import start_mcp_server
+from .popup import PopupWindowCache, UsagePopup, new_window_cache
 from .tray_icon import create_icon_image, create_status_image
 
 __all__ = ['UsageMonitorForCodex', 'crash_log']
-
-# Seconds after a reset at which to place the confirming poll.  A small buffer
-# absorbs minor timing differences (clocks, caches, server-side propagation).
-RESET_BUFFER = 5
 
 
 def _future_iso(**kwargs: float) -> str:
@@ -101,10 +101,22 @@ def _align_to_reset(interval: int, next_reset: float | None) -> tuple[int, bool]
 class UsageMonitorForCodex:
     """System tray application displaying Codex usage."""
 
-    def __init__(self) -> None:
-        """Set up the tray icon with context menu and polling state."""
+    def __init__(self, notification_identity_registered: bool = False, *, popup_windows: PopupWindowCache | None = None) -> None:
+        """Set up the tray icon with context menu and polling state.
+
+        Parameters
+        ----------
+        notification_identity_registered : bool
+            Result of ``register_notification_identity()``, which decides
+            whether notifications may be posted under the app's own identity.
+        popup_windows : PopupWindowCache, optional
+            Popup window registered before the GUI loop starts.
+        """
         self.running = True
         self.cache = UsageCache()
+        self._manual_refresh_condition = threading.Condition()
+        self._manual_refresh_active = False
+        self._notification_identity_registered = notification_identity_registered
 
         # Last raw API response (may contain 'error') - for icon and polling decisions
         self._last_response: dict[str, Any] = {}
@@ -126,6 +138,7 @@ class UsageMonitorForCodex:
         self._popup_lock = threading.Lock()
         self._popup_open = False
         self._popup_closed_at = 0.0
+        self._popup_windows = popup_windows if popup_windows is not None else new_window_cache()
         self._next_poll_time: float | None = None
 
         # Theme state
@@ -147,6 +160,7 @@ class UsageMonitorForCodex:
                     T['menu_quick_action'], self.on_run_quick_action,
                     visible=self._quick_action_menu_visible,
                 ),
+                pystray.MenuItem(T['refresh'], self.on_refresh),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem(
                     T['autostart'], self.on_toggle_autostart,
@@ -186,6 +200,11 @@ class UsageMonitorForCodex:
                 print('A quick action is configured, but this system does not report tray double-clicks. '
                       'Use the tray menu entry instead.')
 
+        # Where the panel drives the tray icon, a left-click only reaches this
+        # process as an Activate call, which has to be answered explicitly -
+        # otherwise the panel opens the menu instead of the popup.
+        install_tray_activate_handler(self.on_show_popup)
+
     # Menu actions
 
     def on_show_popup(self, icon: Any = None, item: Any = None) -> None:
@@ -203,6 +222,31 @@ class UsageMonitorForCodex:
     def on_restart(self, icon: Any = None, item: Any = None) -> None:
         self.restart_requested = True
         self.on_quit(icon, item)
+
+    def on_refresh(self, icon: Any = None, item: Any = None) -> None:
+        """Request a refresh without blocking the tray message pump."""
+        threading.Thread(target=self.refresh_now, daemon=True).start()
+
+    def refresh_now(self) -> None:
+        """Refresh once on request, coalescing simultaneous manual requests.
+
+        A caller arriving while another manual refresh runs waits for that
+        one to finish instead of starting a second, so the popup button and
+        the tray entry share a single request.
+        """
+        with self._manual_refresh_condition:
+            if self._manual_refresh_active:
+                while self._manual_refresh_active:
+                    self._manual_refresh_condition.wait()
+                return
+            self._manual_refresh_active = True
+
+        try:
+            self.update(manual=True)
+        finally:
+            with self._manual_refresh_condition:
+                self._manual_refresh_active = False
+                self._manual_refresh_condition.notify_all()
 
     def on_open_project(self, icon: Any = None, item: Any = None) -> None:
         webbrowser.open(PROJECT_URL)
@@ -323,18 +367,21 @@ class UsageMonitorForCodex:
         try:
             needs_profile = not self.cache.profile
             needs_refresh = self._should_refresh_usage()
-            if needs_profile or needs_refresh:
-                # Single thread: ensure_profile() and update() both acquire
-                # cache._lock, so they must run sequentially.  Two threads
-                # would cause update()'s non-blocking acquire to fail while
-                # ensure_profile() holds the lock.
-                def _bg_refresh() -> None:
-                    if needs_profile:
-                        self.cache.ensure_profile()
-                    if needs_refresh:
-                        self.update()
-                threading.Thread(target=_bg_refresh, daemon=True).start()
-            UsagePopup(self)
+
+            # Single thread: ensure_profile(), update() and ensure_prepaid()
+            # all acquire cache._lock, so they must run sequentially.  Two
+            # threads would cause update()'s non-blocking acquire to fail while
+            # another call holds the lock.  The balance comes last because it
+            # needs the organization from the profile, and is skipped when the
+            # update has just read it.
+            def _bg_refresh() -> None:
+                if needs_profile:
+                    self.cache.ensure_profile()
+                if needs_refresh:
+                    self.update()
+                self.cache.ensure_prepaid()
+            threading.Thread(target=_bg_refresh, daemon=True).start()
+            UsagePopup(self, self._popup_windows)
         finally:
             self._popup_closed_at = time.time()
             self._popup_open = False
@@ -344,13 +391,22 @@ class UsageMonitorForCodex:
     # Tray rendering
 
     def _render_tray(self) -> None:
-        """Re-render tray icon and tooltip from current state."""
+        """Re-render tray icon and tooltip from current state.
+
+        During a 429 backoff the last successful numbers stay in the tray,
+        and the tooltip names the time they are from - the rate limit says
+        nothing about the quotas, unlike the other errors.
+        """
         data = self._last_response
+        stale_since = None
+        if data.get('rate_limited') and self.cache.usage:
+            data = self.cache.usage
+            stale_since = self.cache.last_success_time
+
         if 'error' in data:
             self.icon.icon = create_status_image('C!' if data.get('auth_error') else '!', self._light_taskbar)
         else:
-            top_field, top_mode = ICON_FIELDS[0].split(':', 1) if ':' in ICON_FIELDS[0] else (ICON_FIELDS[0], 'utilization')
-            bottom_field, bottom_mode = ICON_FIELDS[1].split(':', 1) if ':' in ICON_FIELDS[1] else (ICON_FIELDS[1], 'utilization')
+            (top_field, top_mode), (bottom_field, bottom_mode) = resolve_icon_fields(ICON_FIELDS, POPUP_FIELDS, data)
             # isinstance instead of truthiness: a configured field may point at
             # a non-dict response value (e.g. the raw limits array).
             top_entry = data.get(top_field)
@@ -363,8 +419,8 @@ class UsageMonitorForCodex:
             pct_bottom = bottom_entry.get('utilization', 0) or 0
             top_period = field_period(top_field)
             bottom_period = field_period(bottom_field)
-            time_pct_top = elapsed_pct(top_entry.get('resets_at', ''), top_period) if top_period else None
-            time_pct_bottom = elapsed_pct(bottom_entry.get('resets_at', ''), bottom_period) if bottom_period else None
+            time_pct_top = elapsed_pct(top_entry.get('resets_at', ''), top_period, field=top_field) if top_period else None
+            time_pct_bottom = elapsed_pct(bottom_entry.get('resets_at', ''), bottom_period, field=bottom_field) if bottom_period else None
             extra = data.get('extra_usage') or {}
             extra_limit = extra.get('monthly_limit') or 0
             extra_used = extra.get('used_credits') or 0
@@ -376,8 +432,9 @@ class UsageMonitorForCodex:
                 mode_top=top_mode, mode_bottom=bottom_mode,
                 time_pct_top=time_pct_top, time_pct_bottom=time_pct_bottom,
                 extra_usage_available=extra_usage_available,
+                top_blocks_all=blocks_all_usage(top_field, top_entry), bottom_blocks_all=blocks_all_usage(bottom_field, bottom_entry),
             )
-        self.icon.title = self._tooltip_prefix + format_tooltip(data)
+        self.icon.title = fit_tooltip(self._tooltip_prefix + format_tooltip(data, stale_since=stale_since), TOOLTIP_MAX_LENGTH)
 
     def _on_theme_changed(self) -> None:
         """Re-render the tray icon when the Windows theme changes."""
@@ -391,7 +448,7 @@ class UsageMonitorForCodex:
 
     # Update orchestration
 
-    def update(self, force: bool = False) -> None:
+    def update(self, force: bool = False, *, manual: bool = False) -> None:
         """Request a data refresh from the cache and process the result.
 
         Parameters
@@ -401,8 +458,11 @@ class UsageMonitorForCodex:
             backoff so the refresh happens immediately.  Used after a
             confirmed account switch, where the freshly selected account
             has no polling history that those throttles need to protect.
+        manual : bool
+            Allow an early refresh while retaining the manual floor,
+            reset protection, rate-limit backoff, and recovery guards.
         """
-        result = self.cache.update(force=force)
+        result = self.cache.update(force=force, manual=manual, with_prepaid=self._popup_open)
         if result.data is None:
             return
 
@@ -411,7 +471,7 @@ class UsageMonitorForCodex:
 
         # Handle CLI update notification from token refresh
         if NOTIFY_CODEX_UPDATE and result.token_refresh and result.token_refresh.updated:
-            self.icon.notify(
+            self._notify(
                 T['notify_update'].format(old=result.token_refresh.old_version, new=result.token_refresh.new_version),
                 T['notify_update_title'],
             )
@@ -450,6 +510,7 @@ class UsageMonitorForCodex:
             self._prev_utilization = {}
             self._notified_thresholds = {}
             self._prev_account_uuid = current_account_uuid
+            self.cache.restart_history()
             return
         self._prev_account_uuid = current_account_uuid
 
@@ -462,6 +523,7 @@ class UsageMonitorForCodex:
                 quota_fields[key] = value.get('utilization', 0) or 0
 
         # Notify when quota resets after being nearly exhausted, but only if no other quota is blocking usage.
+        # An exhausted quota scoped to one model or surface blocks nothing else, so it does not hold the notification back.
         # While idle/locked, defer notifications until the user returns (avoids lock screen privacy concerns).
         # The message carries no field information, so several quotas resetting
         # within one polling gap still produce a single notification.
@@ -477,7 +539,11 @@ class UsageMonitorForCodex:
 
             _, unit, _ = parsed
             reset_threshold = 95 if unit == 'hour' else 98
-            any_blocking = any(other_pct >= 99 for other_key, other_pct in quota_fields.items() if other_key != key)
+            any_blocking = False
+            for other_key, other_pct in quota_fields.items():
+                if other_key != key and other_pct >= 99 and blocks_all_usage(other_key, result.data.get(other_key)):
+                    any_blocking = True
+                    break
 
             if prev > reset_threshold and pct < prev and not any_blocking:
                 reset_detected = True
@@ -494,7 +560,7 @@ class UsageMonitorForCodex:
         self._check_threshold_alerts(result.data)
 
         # Adaptive polling: speed up when icon top field usage is increasing
-        icon_top_key = ICON_FIELDS[0].split(':', 1)[0]
+        icon_top_key = resolve_icon_fields(ICON_FIELDS, POPUP_FIELDS, result.data)[0][0]
         icon_top_pct = quota_fields.get(icon_top_key, 0)
         icon_top_prev = self._prev_utilization.get(icon_top_key)
         if icon_top_prev is not None and icon_top_pct > icon_top_prev:
@@ -510,6 +576,10 @@ class UsageMonitorForCodex:
         self._first_update_done = True
 
     # Notifications
+
+    def _notify(self, message: str, title: str) -> None:
+        """Show a notification under the app's own identity where one is registered."""
+        show_notification(self.icon, message, title, self._notification_identity_registered)
 
     def _notify_or_defer(self, category: str, message: str, title: str) -> None:
         """Show a notification immediately, or defer it if the user is away.
@@ -529,7 +599,7 @@ class UsageMonitorForCodex:
             with self._notify_lock:
                 self._deferred_notifications[category] = (message, title)
         else:
-            self.icon.notify(message, title)
+            self._notify(message, title)
 
     def _flush_deferred_notifications(self) -> None:
         """Show all deferred notifications and clear the queue.
@@ -541,7 +611,7 @@ class UsageMonitorForCodex:
         with self._notify_lock:
             pending, self._deferred_notifications = self._deferred_notifications, {}
         for message, title in pending.values():
-            self.icon.notify(message, title)
+            self._notify(message, title)
 
     def _check_threshold_alerts(self, data: dict[str, Any]) -> None:
         """Show a notification when usage crosses a configured threshold.
@@ -571,7 +641,7 @@ class UsageMonitorForCodex:
             if ALERT_TIME_AWARE and highest_exceeded > last_notified and highest_exceeded < ALERT_TIME_AWARE_BELOW:
                 period = field_period(variant_key)
                 if period:
-                    time_pct = elapsed_pct(entry.get('resets_at'), period)
+                    time_pct = elapsed_pct(entry.get('resets_at'), period, field=variant_key)
                     if time_pct is not None and pct <= time_pct:
                         self._notified_thresholds[variant_key] = highest_exceeded
                         continue
@@ -665,7 +735,8 @@ class UsageMonitorForCodex:
         """Build environment variables describing the current quota state.
 
         Emits one ``USAGE_MONITOR_UTILIZATION_<FIELD>`` /
-        ``USAGE_MONITOR_RESETS_AT_<FIELD>`` pair per detected quota field, plus
+        ``USAGE_MONITOR_RESETS_AT_<FIELD>`` pair per quota field that applies
+        to the account, so a quota the API only announces is left out, plus
         ``USAGE_MONITOR_EXTRA_USED`` when paid extra usage is enabled and
         ``USAGE_MONITOR_EXTRA_LIMIT`` when it also has a monthly limit (an
         uncapped account has no limit to report).  Shared by the startup and
@@ -673,7 +744,7 @@ class UsageMonitorForCodex:
         """
         env_vars: dict[str, str] = {}
         for key, entry in data.items():
-            if key == 'extra_usage' or not isinstance(entry, dict) or 'utilization' not in entry:
+            if key == 'extra_usage' or not is_active_quota(key, entry):
                 continue
             env_vars[f'USAGE_MONITOR_UTILIZATION_{key.upper()}'] = str(round(entry.get('utilization', 0) or 0))
             env_vars[f'USAGE_MONITOR_RESETS_AT_{key.upper()}'] = entry.get('resets_at') or ''
@@ -786,20 +857,7 @@ class UsageMonitorForCodex:
 
     def _reset_offsets(self) -> list[float]:
         """Return seconds until each known quota reset, negative once it has passed."""
-        now = datetime.now(timezone.utc)
-        offsets = []
-        for entry in self._last_response.values():
-            if not isinstance(entry, dict) or not entry.get('resets_at'):
-                continue
-            try:
-                # The subtraction stays inside the guard: a timestamp without a
-                # UTC offset parses fine and only fails when subtracted.
-                reset_time = datetime.fromisoformat(entry['resets_at'])
-                offsets.append((reset_time - now).total_seconds())
-            except Exception:
-                continue
-
-        return offsets
+        return reset_offsets(self._last_response, datetime.now(timezone.utc))
 
     def _seconds_until_next_reset(self) -> float | None:
         """Return seconds until the earliest upcoming quota reset, or None."""
@@ -935,15 +993,13 @@ class UsageMonitorForCodex:
     def _polling_throttled(self) -> bool:
         """Return whether polling runs on the reduced away cadence.
 
-        An open popup holds the normal cadence: its numbers are on screen and
-        would go stale in front of the user, however long ago the last mouse
-        move was.  A covered screen overrides that - nobody reads a popup
-        behind the lock screen or a screensaver.
+        An open popup does not hold the normal cadence on its own: a pinned
+        popup stays on screen while nobody is at the machine, and every poll
+        counts against the per-account rate limit.  The idle time decides, as
+        it does for a presence status.  A covered screen throttles as well -
+        nobody reads anything behind the lock screen or a screensaver.
         """
-        if self._popup_open and not self._screen_hidden():
-            return False
-
-        return self._is_user_away()
+        return self._screen_hidden() or self._is_user_away()
 
     def poll_loop(self) -> None:
         """Poll the API in a loop with adaptive intervals.
@@ -1035,8 +1091,10 @@ class UsageMonitorForCodex:
             if autostart_supported():
                 sync_autostart_path()
             if not api_headers():
-                icon.notify(f"{T['warn_no_token']}\n{T['warn_login']}", T['popup_title'])
+                self._notify(f"{T['warn_no_token']}\n{T['warn_login']}", T['popup_title'])
             threading.Thread(target=watch_theme_change, args=(self._on_theme_changed,), daemon=True).start()
+            if MCP_SERVER:
+                start_mcp_server(lambda: self.cache.snapshot)
             self.poll_loop()
         except Exception:
             crash_log(traceback.format_exc())
