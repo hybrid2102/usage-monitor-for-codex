@@ -1131,8 +1131,12 @@ class TestUpdateLoopResilience(unittest.TestCase):
         popup._window.evaluate_js.side_effect = eval_js
 
         iterations = [0]
+        loop_thread = threading.get_ident()
 
         def guarded_sleep(_seconds):
+            # The patch is process-wide: a sleep in another thread is not a pass of this loop.
+            if threading.get_ident() != loop_thread:
+                return
             iterations[0] += 1
             if iterations[0] > 10:
                 popup._running = False
@@ -1166,8 +1170,12 @@ class TestUpdateLoopResilience(unittest.TestCase):
         popup._window.evaluate_js.side_effect = eval_js
 
         iterations = [0]
+        loop_thread = threading.get_ident()
 
         def guarded_sleep(_seconds):
+            # The patch is process-wide: a sleep in another thread is not a pass of this loop.
+            if threading.get_ident() != loop_thread:
+                return
             iterations[0] += 1
             if iterations[0] > 10:
                 popup._running = False
