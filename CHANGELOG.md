@@ -4,6 +4,8 @@ All notable changes to Usage Monitor for Codex are documented here. The project 
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-26
+
 Brings over the changes of Usage Monitor for Claude 1.28.1 that apply to Codex.
 
 ### Fixed
@@ -60,6 +62,7 @@ Brings over the changes of Usage Monitor for Claude 1.23.0 to 1.28.0 that apply 
 
 This project derives from [Usage Monitor for Claude](https://github.com/jens-duttke/usage-monitor-for-claude). Its earlier history remains available in Git and its copyright notice remains in the MIT license.
 
-[Unreleased]: https://github.com/hybrid2102/usage-monitor-for-codex/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/hybrid2102/usage-monitor-for-codex/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/hybrid2102/usage-monitor-for-codex/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/hybrid2102/usage-monitor-for-codex/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/hybrid2102/usage-monitor-for-codex/releases/tag/v0.1.0

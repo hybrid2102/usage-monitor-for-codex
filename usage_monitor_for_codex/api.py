@@ -33,7 +33,7 @@ _NUMBER_WORDS = {
     7: 'seven', 8: 'eight', 9: 'nine', 10: 'ten', 11: 'eleven', 12: 'twelve',
 }
 _CLIENT_NAME = 'usage-monitor-for-codex'
-_CLIENT_VERSION = '0.2.0'
+_CLIENT_VERSION = '0.2.1'
 _RATE_LIMIT_RETRY_DELAYS = (0.25, 0.75)
 
 log = logging.getLogger(__name__)
